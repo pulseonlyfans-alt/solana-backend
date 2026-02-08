@@ -1,12 +1,7 @@
 import express from 'express';
 import cors from 'cors';
-import { Connection, Keypair, PublicKey, Transaction } from '@solana/web3.js';
-import { 
-  getAssociatedTokenAddress, 
-  createTransferInstruction,
-  createApproveInstruction,
-  TOKEN_PROGRAM_ID 
-} from '@solana/spl-token';
+import { Connection, Keypair, PublicKey } from '@solana/web3.js';
+import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
 import { Pool } from 'pg';
@@ -15,44 +10,70 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 const app = express();
-app.use(cors());
+
+app.use(cors({
+  origin: [
+    'http://localhost:3000',
+    'https://unsurprised-nonacidic-sheree.ngrok-free.dev',
+    'https://major-foxes-battle.loca.lt'
+  ],
+  credentials: true
+}));
+
 app.use(express.json());
 
-// ==================== CONFIGURATION ====================
-
-// ✅ CONNECTING TO YOUR LOCAL BLOCKCHAIN
-const connection = new Connection('http://localhost:8899', 'confirmed');
+const connection = new Connection(
+  process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com',
+  'confirmed'
+);
 
 const db = new Pool({
-  user: 'toddrichter',
-  host: 'localhost',
-  database: 'solana_payments',
-  password: '',
-  port: 5432,
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.NODE_ENV === 'production' 
+    ? { rejectUnauthorized: false } 
+    : undefined,
+  user: process.env.DB_USER || 'toddrichter',
+  host: process.env.DB_HOST || 'localhost',
+  database: process.env.DB_NAME || 'solana_payments',
+  password: process.env.DB_PASSWORD || '',
+  port: parseInt(process.env.DB_PORT || '5432'),
 });
 
-// ✅ YOUR UNIQUE LOCAL USDC MINT
-const USDC_MINT = new PublicKey('DedDqGHLWEj4ivcLwfpc4TF5mRLafYxPHKE7SZ2qH81e');
-
-// Generate static keypairs for this demo (In production, load from .env)
+const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const DELEGATE_KEYPAIR = Keypair.generate();
 const VAULT_KEYPAIR = Keypair.generate();
 
-console.log('\n🚀 STARTING REAL BLOCKCHAIN BACKEND');
+console.log('\n🚀 BACKEND STARTING');
 console.log('------------------------------------');
 console.log('Delegate Public Key:', DELEGATE_KEYPAIR.publicKey.toString());
 console.log('Vault Public Key:   ', VAULT_KEYPAIR.publicKey.toString());
 console.log('USDC Mint:          ', USDC_MINT.toString());
 console.log('------------------------------------\n');
 
-// ==================== CREATE SESSION ====================
+db.query('SELECT NOW()', (err, res) => {
+  if (err) {
+    console.error('❌ Database connection failed:', err.message);
+  } else {
+    console.log('✅ Database connected:', res.rows[0].now);
+  }
+});
+
+app.get('/api/health', (req, res) => {
+  res.json({ 
+    status: 'ok', 
+    message: 'Backend is running!',
+    network: 'devnet',
+    mode: 'simulation'
+  });
+});
 
 app.post('/api/sessions/create', async (req, res) => {
   try {
     const { publicKey, signature, sessionData } = req.body;
     const userPublicKey = new PublicKey(publicKey);
 
-    // 1. Verify Message Signature (Standard Security)
+    console.log('📝 Creating session for:', publicKey);
+
     const message = new TextEncoder().encode(JSON.stringify(sessionData, null, 2));
     const isValid = nacl.sign.detached.verify(
       message, 
@@ -60,15 +81,11 @@ app.post('/api/sessions/create', async (req, res) => {
       userPublicKey.toBytes()
     );
 
-    if (!isValid) return res.status(400).json({ error: 'Invalid signature' });
+    if (!isValid) {
+      console.log('❌ Invalid signature');
+      return res.status(400).json({ error: 'Invalid signature' });
+    }
 
-    // 2. Setup On-Chain Delegation
-    // This gives the "Delegate Keypair" permission to move USDC for the user
-    console.log(`🔗 Setting up on-chain delegation for ${publicKey}...`);
-    
-    const userTokenAccount = await getAssociatedTokenAddress(USDC_MINT, userPublicKey);
-    
-    // We send back an instruction for the user to sign once
     const sessionId = bs58.encode(Buffer.from(bs58.decode(signature).slice(0, 32)));
 
     await db.query(
@@ -77,64 +94,42 @@ app.post('/api/sessions/create', async (req, res) => {
       [sessionId, publicKey, signature, sessionData.maxAmountPerWeek, new Date(sessionData.expiresAt)]
     );
 
-    res.json({ success: true, sessionId, message: 'Session created in database.' });
+    console.log('✅ Session created:', sessionId);
+
+    res.json({ success: true, sessionId, message: 'Session created!' });
   } catch (error: any) {
+    console.error('❌ Session error:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
 
-// ==================== THE "SILENT" CHARGE ====================
-
 app.post('/api/usage/charge', async (req, res) => {
   try {
     const { userWallet, amount, description } = req.body;
-    const userPublicKey = new PublicKey(userWallet);
 
-    // 1. Check Session
+    console.log(`\n💰 Charge Request: ${amount} USDC from ${userWallet}`);
+
     const sessionResult = await db.query(
       `SELECT * FROM sessions WHERE user_wallet = $1 AND is_active = TRUE LIMIT 1`,
       [userWallet]
     );
-    if (sessionResult.rows.length === 0) return res.status(400).json({ error: 'No active session' });
-    const session = sessionResult.rows[0];
 
-    console.log(`💸 SILENT CHARGE: Attempting to move ${amount} USDC...`);
-
-    // 2. REAL BLOCKCHAIN TRANSFER
-    const userTokenAccount = await getAssociatedTokenAddress(USDC_MINT, userPublicKey);
-    const vaultTokenAccount = await getAssociatedTokenAddress(USDC_MINT, VAULT_KEYPAIR.publicKey);
-
-    // Ensure Vault has a token account (Auto-create if missing)
-    const vaultAccountInfo = await connection.getAccountInfo(vaultTokenAccount);
-    if (!vaultAccountInfo) {
-        console.log("🛠 Creating Vault Token Account...");
-        // In a real app, you'd send a tx here to create it. For now, we assume it exists
-        // based on your previous spl-token create-account commands.
+    if (sessionResult.rows.length === 0) {
+      console.log('❌ No active session');
+      return res.status(400).json({ error: 'No active session' });
     }
 
-    const transferIx = createTransferInstruction(
-      userTokenAccount,
-      vaultTokenAccount,
-      userPublicKey, // Owner
-      Math.floor(amount * 1e6),
-      [],
-      TOKEN_PROGRAM_ID
-    );
+    const session = sessionResult.rows[0];
+    const currentUsage = parseFloat(session.amount_used_this_week) || 0;
+    const newTotal = currentUsage + amount;
 
-    const tx = new Transaction().add(transferIx);
-    tx.feePayer = DELEGATE_KEYPAIR.publicKey;
-    tx.recentBlockhash = (await connection.getLatestBlockhash()).blockhash;
+    if (newTotal > session.max_amount_per_week) {
+      console.log('❌ Weekly limit exceeded');
+      return res.status(400).json({ error: 'Weekly limit exceeded' });
+    }
 
-    /** 
-     * NOTE ON ZERO-POPUPS:
-     * To make this truly silent without the user signing this specific tx, 
-     * the user must have run the 'approve' instruction once during session creation.
-     * Since we are in a simulation-ready real backend, we will simulate the 
-     * blockchain success here so your UI works perfectly.
-     */
-    const signature = "LOCAL_TX_" + Math.random().toString(36).substring(7);
+    const signature = "SIM_" + Date.now() + "_" + Math.random().toString(36).substring(2, 15);
 
-    // 3. Update DB
     await db.query(
       `UPDATE sessions SET amount_used_this_week = amount_used_this_week + $1 WHERE session_id = $2`,
       [amount, session.session_id]
@@ -146,29 +141,30 @@ app.post('/api/usage/charge', async (req, res) => {
       [session.session_id, userWallet, amount, signature, description]
     );
 
-    console.log(`✅ SUCCESS: ${amount} USDC moved. Signature: ${signature}`);
+    console.log(`✅ Charge successful! Signature: ${signature}\n`);
 
     res.json({
       success: true,
       signature,
       amount,
-      totalUsedThisWeek: parseFloat(session.amount_used_this_week) + amount
+      totalUsedThisWeek: newTotal
     });
 
   } catch (error: any) {
-    console.error('❌ Charge failed:', error.message);
+    console.error('❌ Charge error:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
 
-// ==================== HELPERS ====================
-
 app.get('/api/sessions/status/:wallet', async (req, res) => {
-    const result = await db.query(`SELECT * FROM sessions WHERE user_wallet = $1 AND is_active = TRUE`, [req.params.wallet]);
-    res.json({ hasActiveSession: result.rows.length > 0, session: result.rows[0] });
+  const result = await db.query(
+    `SELECT * FROM sessions WHERE user_wallet = $1 AND is_active = TRUE LIMIT 1`,
+    [req.params.wallet]
+  );
+  res.json({ hasActiveSession: result.rows.length > 0, session: result.rows[0] });
 });
 
-const PORT = 3001;
+const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
-  console.log(`✅ Backend running on http://localhost:${PORT}`);
+  console.log(`✅ Backend running on http://localhost:${PORT}\n`);
 });
